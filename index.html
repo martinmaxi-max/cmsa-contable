@@ -77,6 +77,8 @@ table.mt th:first-child,table.mt th:nth-child(2){text-align:left;}
 table.mt td{padding:7px 10px;font-size:12px;border-bottom:1px solid #f9fafb;text-align:right;font-family:monospace;}
 table.mt td:first-child,table.mt td:nth-child(2){text-align:left;font-family:system-ui;font-size:12px;}
 table.mt tr:nth-child(even){background:#f8fafc;}
+table.mt.num th:nth-child(2){text-align:right;}
+table.mt.num td:nth-child(2){text-align:right;font-family:monospace;}
 table.mt .tot-row{background:#f1f5f9;border-top:2px solid #e2e8f0;font-weight:800;}
 /* CUENTAS */
 table.ct{width:100%;border-collapse:collapse;}
@@ -1707,6 +1709,86 @@ function opcChino(cur){
   return PLAN_CHINO.filter(p=>p.imp).map(p=>`<option value="${esc(p.c)}" ${cur===p.c?"selected":""}>${esc(p.c)} - ${esc(p.d)}</option>`).join("");
 }
 
+// ─── ASIENTOS FILTRADOS POR TIPO (todos los meses) ───────────────────────────
+function tiposCargados(){
+  const t=new Set();
+  for(let p=0;p<nPer();p++)(E.apm[p]||[]).forEach(a=>{if(a.tipo)t.add(a.tipo);});
+  return TIPOS.filter(x=>t.has(x)).concat([...t].filter(x=>TIPOS.indexOf(x)<0));
+}
+function selFiltroTipo(){
+  let h=`<select class="fi" style="max-width:330px;font-size:12px" onchange="setFiltroTipo(this.value)" title="Ver un tipo de asiento en todos los meses">
+    <option value="">Filtrar por tipo: todos los del mes</option>`;
+  tiposCargados().forEach(t=>h+=`<option value="${esc(t)}" ${E.filtroTipo===t?"selected":""}>${esc(t)}</option>`);
+  return h+`</select>`;
+}
+function setFiltroTipo(v){E.filtroTipo=v||"";window.scrollTo(0,0);render();}
+function abrirAsiento(per,id){
+  E.filtroTipo="";E.mes=per;
+  (E.apm[per]||[]).forEach(a=>{if(a.id===id)a.col=false;});
+  render();
+  setTimeout(()=>{const el=document.getElementById("as_"+id);if(el)el.scrollIntoView({behavior:"smooth",block:"start"});},50);
+}
+function renderPorTipo(){
+  const t=E.filtroTipo,modo=E.filtroModo||"mes";
+  const items=[];
+  for(let per=0;per<nPer();per++)(E.apm[per]||[]).forEach((a,i)=>{if(a.tipo===t)items.push({per,a,i});});
+  items.forEach(x=>recalcDerivados(x.a,x.per));
+  const tot=a=>{let d=0,hh=0;a.lineas.forEach(l=>{d+=valLinea(a,l,"D");hh+=valLinea(a,l,"H");});return{d,h:hh};};
+  let h=`<div class="toolbar"><h2>Asientos por tipo</h2>${selFiltroTipo()}
+    <span class="badge bl">${items.length} asiento(s) en ${new Set(items.map(x=>x.per)).size} mes(es)</span>
+    <div style="flex:1"></div>
+    <button class="btn sm ${modo==="mes"?"primary":""}" onclick="E.filtroModo='mes';render()">Por mes</button>
+    <button class="btn sm ${modo==="comp"?"primary":""}" onclick="E.filtroModo='comp';render()">Comparativo</button>
+    <button class="btn sm" onclick="setFiltroTipo('')">&#x2715; Quitar filtro</button></div>`;
+  if(!items.length)return h+`<div class="empty">No hay asientos de este tipo en el ejercicio.</div>`;
+  if(modo==="mes"){
+    items.forEach(x=>{
+      const a=x.a,s=tot(a),ok=Math.abs(s.d-s.h)<0.02&&s.d>0;
+      h+=`<div class="card"><div class="card-head">
+        <span class="badge bl">${esc(perLabel(x.per))}</span><span class="mini">asiento #${x.i+1} del mes</span>
+        <span class="badge ${ok?"gn":"rd"}" style="margin-left:auto">D: ${fmtD(s.d)} | H: ${fmtD(s.h)} ${ok?"&#x2713;":"&#x2717;"}</span>
+        <button class="btn sm" onclick="abrirAsiento(${x.per},'${a.id}')">Abrir en el mes &rarr;</button></div>
+        <table class="mt"><thead><tr><th style="text-align:left">Cuenta</th><th style="text-align:left;width:90px">Cód. chino</th><th style="width:150px">Debe</th><th style="width:150px">Haber</th></tr></thead><tbody>`;
+      a.lineas.forEach(l=>{
+        const d=valLinea(a,l,"D"),hv=valLinea(a,l,"H");
+        if(!d&&!hv)return;
+        h+=`<tr><td style="text-align:left">${l.formula?"&#x192; ":""}${esc(l.cuenta)}</td><td style="text-align:left">${esc(l.ccodigo||"")}</td>
+          <td>${d?fmtD(d):""}</td><td>${hv?fmtD(hv):""}</td></tr>`;
+      });
+      h+=`</tbody></table></div>`;
+    });
+    return h;
+  }
+  // Comparativo: cuentas en filas, meses en columnas (neto Debe - Haber del mes)
+  const meses=[...new Set(items.map(x=>x.per))].sort((a,b)=>a-b);
+  const ctas=[],val={},tD={},tH={};
+  items.forEach(x=>{
+    const s=tot(x.a);tD[x.per]=(tD[x.per]||0)+s.d;tH[x.per]=(tH[x.per]||0)+s.h;
+    x.a.lineas.forEach(l=>{
+      const v=valLinea(x.a,l,"D")-valLinea(x.a,l,"H");
+      if(!l.cuenta||(!v&&!(val[l.cuenta]&&val[l.cuenta][x.per]!==undefined)))return;
+      if(ctas.indexOf(l.cuenta)<0)ctas.push(l.cuenta);
+      val[l.cuenta]=val[l.cuenta]||{};val[l.cuenta][x.per]=(val[l.cuenta][x.per]||0)+v;
+    });
+  });
+  const cel=v=>v==null||Math.abs(v)<0.005?"":fmtD(Math.abs(v))+(v>0?" D":" H");
+  h+=`<div class="mini" style="margin:-4px 0 8px">Importe neto de cada cuenta en el mes (D = Debe, H = Haber). Click en el mes para abrirlo.</div>
+    <div class="card" style="overflow-x:auto"><table class="mt num"><thead><tr><th style="text-align:left;position:sticky;left:0;background:#f1f5f9">Cuenta</th>`;
+  meses.forEach(p=>{const x=items.find(y=>y.per===p);h+=`<th style="cursor:pointer;color:#1d4ed8" onclick="abrirAsiento(${p},'${x.a.id}')">${esc(perLabel(p).slice(0,3))} ${String(perYM(p).y).slice(2)}</th>`;});
+  h+=`<th style="background:#dbeafe;color:#1e40af">Total</th></tr></thead><tbody>`;
+  ctas.forEach(c=>{
+    let t=0;
+    h+=`<tr><td style="text-align:left;white-space:nowrap;position:sticky;left:0;background:#fff">${esc(c)}</td>`;
+    meses.forEach(p=>{const v=(val[c]||{})[p];if(v)t+=v;h+=`<td style="white-space:nowrap">${cel(v)}</td>`;});
+    h+=`<td style="white-space:nowrap;font-weight:700;background:#f8fafc">${cel(t)}</td></tr>`;
+  });
+  let sd=0;
+  h+=`<tr style="font-weight:700;background:#f1f5f9"><td style="text-align:left;position:sticky;left:0;background:#f1f5f9">Total Debe / Haber</td>`;
+  meses.forEach(p=>{sd+=tD[p];const ok=Math.abs(tD[p]-tH[p])<0.02;h+=`<td style="white-space:nowrap;color:${ok?"#15803d":"#b91c1c"}">${fmtD(tD[p])}</td>`;});
+  h+=`<td style="white-space:nowrap">${fmtD(sd)}</td></tr></tbody></table></div>`;
+  return h;
+}
+
 // ─── CONTROL DE CUENTAS QUE SE CANCELAN ──────────────────────────────────────
 // sig: se devengan en el mes y se pagan en el mismo o el siguiente. Cierran si el
 //      saldo a fin de mes es 0 o igual a lo devengado en ese mes.
@@ -1786,7 +1868,7 @@ function renderControl(){
   if(d){
     h+=`<div class="toolbar"><h2 style="font-size:14px">${esc(d.c.n)}</h2>
       <span class="mini">${d.c.k==="sig"?"Se devenga en el mes y se paga en el mismo mes o en el siguiente: cierra si a fin de mes el saldo es 0 o igual a lo devengado en el mes.":"Se cancela dentro del mismo mes: cierra si a fin de mes el saldo es 0."}</span></div>`;
-    h+=`<div class="card"><table class="mt"><thead><tr>
+    h+=`<div class="card"><table class="mt num"><thead><tr>
       <th style="text-align:left">Mes</th><th>Saldo inicial</th><th>Haber${d.c.k==="sig"?" (devengado)":""}</th><th>Debe por banco</th><th>Debe otros asientos</th><th>Saldo final</th><th style="text-align:left">Estado</th></tr></thead><tbody>`;
     d.f.forEach(x=>{
       const col=x.est==="mal"?"#b91c1c":x.est==="na"?"#94a3b8":x.est==="pend"?"#1d4ed8":"#15803d";
@@ -2716,12 +2798,16 @@ function render(){
   guardarDatos();
   const mes=perLabel(E.mes);
 
-  if(E.vista==="carga"){
+  if(E.vista==="carga"&&E.filtroTipo){
+    app.innerHTML=renderPorTipo();
+  }
+  else if(E.vista==="carga"){
     const list=getMes();const g=tG();
     let h=`<div class="toolbar"><h2>Asientos &mdash; ${mes}</h2>`;
     if(list.length)h+=`<div class="cuadre ${g.ok?"ok":"mal"}">D: ${fmtD(g.d)} | H: ${fmtD(g.h)} ${g.ok?"&#x2713; Cuadra":"&#x2717; No cuadra"}</div>`;
     const ivaChk=getIvaCheck(E.mes);
     if(ivaChk.hay)h+=`<div class="cuadre ${ivaChk.ok?"ok":"mal"}" title="I.V.A. Débito Fiscal cargado en Ventas del mes vs Asiento IVA del mes">IVA Déb.: Ventas ${fmtD(ivaChk.vVentas)} | Asiento ${fmtD(ivaChk.vAsiento)} ${ivaChk.ok?"&#x2713; Coincide":"&#x2717; Dif. "+fmtD(Math.abs(ivaChk.diff))}</div>`;
+    h+=selFiltroTipo();
     h+=`<div style="flex:1"></div>
       <button class="btn sm" onclick="copM()" ${E.mes===0?"disabled":""}>Copiar mes anterior</button>
       <div class="drop-wrap"><button class="btn primary sm" onclick="E.drop=!E.drop;render()">+ Nuevo asiento &#9660;</button>`;
@@ -2739,7 +2825,7 @@ function render(){
       const hTot=a.lineas.reduce((s,l)=>s+pn(l.haber)+(l.formula&&l._t==="H"?calcFormula(a,l):0),0);
       const cuadra=Math.abs(dTot-hTot)<0.02&&dTot>0;
 
-      h+=`<div class="card"><div class="card-head">
+      h+=`<div class="card" id="as_${a.id}"><div class="card-head">
         <span class="badge bl">#${ai+1}</span>
         <select class="tipo-sel" onchange="chgT('${a.id}',this.value)">`;
       if(TIPOS.indexOf(a.tipo)<0)h+=`<option value="${esc(a.tipo)}" selected disabled>${esc(a.tipo)} (plantilla eliminada)</option>`;
