@@ -145,6 +145,7 @@ table.emp tr:nth-child(even){background:#f8fafc;}
   <button class="nav-btn" data-v="saldos" onclick="sv('saldos')">Saldos</button>
   <button class="nav-btn" data-v="cuentas" onclick="sv('cuentas')">Cuentas</button>
   <button class="nav-btn" data-v="importar" onclick="sv('importar')">Importar</button>
+  <button class="nav-btn" data-v="convertir" onclick="sv('convertir')">Convertir PDF</button>
   <button class="nav-btn" data-v="empresas" onclick="sv('empresas')">Empresas</button>
   <button class="nav-btn" data-v="instructivo" onclick="sv('instructivo')">Instructivo</button>
   <span class="save-ind" id="saveInd"></span>
@@ -1882,6 +1883,314 @@ function renderControl(){
   return h;
 }
 
+// ─── CONVERTIR RESÚMENES PDF A EXCEL ─────────────────────────────────────────
+// Lee los resúmenes en PDF de un banco (los que bajan del home banking, no
+// escaneados), los ordena por período, controla que los saldos encadenen y arma
+// un solo Excel con el formato que después toma Importar → Banco. La columna
+// Cuenta queda vacía para clasificar. No depende de la empresa ni del ejercicio.
+const CONV_BANCOS={
+  SANTANDER:{label:"Santander",parser:"parseResSantander",
+    cols:["Fecha","Comprobante","Concepto","Importe","Saldo","Cuenta"]},
+  GALICIA:{label:"Galicia",parser:"parseResGalicia",
+    cols:["Fecha","Descripción","Débitos","Créditos","Saldo","Cuenta","Detalle"]},
+  CREDICOOP:{label:"Credicoop",parser:null,
+    cols:["Fecha","Concepto","Débito","Crédito","Saldo","Cuenta"]}
+};
+const CONV_TOL=0.005;
+const RE_IMP=/-?\s?(?:U\$S|\$)\s?-?\d{1,3}(?:\.\d{3})*,\d{2}/g;
+function convImp(s){const n=numAR(s);return /-/.test(s)?-Math.abs(n):n;}
+function convFecha(s){
+  const m=String(s).match(/^(\d{2})\/(\d{2})\/(\d{2,4})$/);if(!m)return null;
+  let y=parseInt(m[3],10);if(y<100)y+=2000;
+  return{d:parseInt(m[1],10),m:parseInt(m[2],10),y};
+}
+function convFechaTxt(f){return f?String(f.d).padStart(2,"0")+"/"+String(f.m).padStart(2,"0")+"/"+f.y:"";}
+function convFechaKey(f){return f?f.y*10000+f.m*100+f.d:0;}
+function convDia(f){return f?Math.round(Date.UTC(f.y,f.m-1,f.d)/86400000):0;}
+function convDiaF(n){const d=new Date(n*86400000);return{y:d.getUTCFullYear(),m:d.getUTCMonth()+1,d:d.getUTCDate()};}
+const r2=v=>Math.round(v*100)/100;
+
+// Santander: Fecha · Comprobante · Movimiento (+ renglón de detalle) · Débito ·
+// Crédito · Saldo. El signo de cada movimiento sale de cómo cambia el saldo, y
+// se controla contra el importe impreso.
+function parseResSantander(ls){
+  const txt=ls.join(" | ");
+  if(!/Santander/i.test(txt))throw new Error("no parece un resumen del Santander");
+  const ds=txt.match(/Desde:\s*(\d{2}\/\d{2}\/\d{2,4})/),hs=txt.match(/Hasta:\s*(\d{2}\/\d{2}\/\d{2,4})/);
+  const res={desde:ds?convFecha(ds[1]):null,hasta:hs?convFecha(hs[1]):null,movs:[],errores:[],
+    saldoIni:null,saldoFin:null,titular:"",cuenta:"",moneda:"$"};
+  const lt=ls.find(l=>/Desde:/.test(l));
+  if(lt)res.titular=lt.replace(/Desde:.*$/,"").trim();
+  const lc=ls.find(l=>/^Cuenta\b.*N[º°o]/i.test(l));
+  if(lc)res.cuenta=lc.trim();
+  const ini=ls.findIndex(l=>/Fecha\s+Comprobante\s+Movimiento/i.test(l));
+  if(ini<0)throw new Error("no encontré la tabla de movimientos");
+  const corte=/Banco Santander Argentina|correlativo \d|tampoco lo hacen|Salvo error|^\d+\s*-\s*\d+$|Resumen de cuenta|^Movimientos$|Fecha\s+Comprobante|^Saldo total/i;
+  let saldo=null,ult=null,cont=0;
+  for(let i=ini+1;i<ls.length;i++){
+    const l=ls[i];
+    if(/^Saldo total$/i.test(l)||/^Saldo total\s/i.test(l)&&!/Saldo total al/i.test(l)){
+      // El importe puede venir en el mismo renglón o en el siguiente
+      let m=l.match(RE_IMP);
+      if(!m&&ls[i+1])m=ls[i+1].match(RE_IMP);
+      if(m)res.saldoFin=convImp(m[m.length-1]);
+      break;
+    }
+    const mf=l.match(/^(\d{2}\/\d{2}\/\d{2,4})\s+(.*)$/);
+    if(!mf){
+      // Renglón de detalle del movimiento anterior (destinatario de la transferencia, etc.)
+      // (puede traer importes como texto: "0,80% sobre $558.000,00")
+      if(ult&&cont<2&&!corte.test(l)){ult.concepto+=" - "+l;cont++;}
+      else ult=null;
+      continue;
+    }
+    const fecha=convFecha(mf[1]),resto=mf[2];
+    const imps=resto.match(RE_IMP)||[];
+    if(/^Saldo Inicial/i.test(resto)){
+      if(imps.length){res.saldoIni=saldo=convImp(imps[imps.length-1]);res.moneda=/U\$S/.test(imps[imps.length-1])?"U$S":"$";}
+      ult=null;continue;
+    }
+    if(imps.length<2){res.errores.push("Renglón que no pude leer: «"+l+"»");ult=null;continue;}
+    const nuevo=convImp(imps[imps.length-1]),monto=Math.abs(convImp(imps[imps.length-2]));
+    let desc=resto.slice(0,resto.search(/-?\s?(?:U\$S|\$)\s?-?\d/)).trim();
+    let comp="";
+    const mc=desc.match(/^(\d{4,})\s+(.*)$/);if(mc){comp=mc[1];desc=mc[2];}
+    let imp;
+    if(saldo==null){imp=null;res.errores.push(convFechaTxt(fecha)+": no tengo saldo anterior para saber el signo");}
+    else{
+      imp=r2(nuevo-saldo);
+      if(Math.abs(Math.abs(imp)-monto)>CONV_TOL)
+        res.errores.push(convFechaTxt(fecha)+" «"+desc+"»: el saldo cambia "+fmtD(imp)+" pero el importe impreso es "+fmtD(monto)+".");
+    }
+    ult={fecha,comp,concepto:desc,importe:imp,saldo:nuevo};
+    res.movs.push(ult);cont=0;saldo=nuevo;
+  }
+  if(res.saldoIni==null)res.errores.push("no encontré el saldo inicial");
+  if(res.saldoFin==null)res.errores.push("no encontré el saldo total del final");
+  // El resumen consolidado puede traer más de una cuenta (pesos y dólares): se lee la primera
+  const ctasTabla=new Set();
+  ls.forEach((l,i)=>{if(i&&/Fecha\s+Comprobante\s+Movimiento/i.test(l)){const m=ls[i-1].match(/N[º°o]\s*([\d\-\/]+)/);if(m)ctasTabla.add(m[1]);}});
+  if(ctasTabla.size>1)
+    res.errores.push("el PDF trae movimientos de más de una cuenta y solo se leyó la primera ("+res.cuenta+"). Bajá el resumen de cada cuenta por separado.");
+  else if(saldo!=null&&Math.abs(saldo-res.saldoFin)>CONV_TOL)
+    res.errores.push("el último saldo de la tabla ("+fmtD(saldo)+") no coincide con el saldo total ("+fmtD(res.saldoFin)+").");
+  return res;
+}
+
+// Galicia: Fecha · Descripción · Origen · Crédito · Débito (con signo menos) ·
+// Saldo, con renglones de detalle abajo (período, ordenante, CUIT, banco).
+// El saldo inicial y el final vienen arriba, en el cuadro "Saldos", y al pie
+// de la tabla hay una línea Total con créditos, débitos y saldo final.
+// Los saldos negativos vienen con el menos al final ("13.167,89-")
+const RE_IMP_G=/-?\$?\s?-?\d{1,3}(?:\.\d{3})*,\d{2}-?/g;
+function parseResGalicia(ls){
+  const txt=ls.join(" | ");
+  if(!/Galicia|Resumen de Cuenta Corriente en/i.test(txt))throw new Error("no parece un resumen del Galicia");
+  const iMov=ls.findIndex(l=>/^Movimientos$/i.test(l));
+  const iTab=ls.findIndex(l=>/^Fecha\s+Descripci[oó]n/i.test(l));
+  if(iTab<0)throw new Error("no encontré la tabla de movimientos");
+  const cab=ls.slice(0,iMov>=0?iMov:iTab);
+  const res={desde:null,hasta:null,movs:[],errores:[],saldoIni:null,saldoFin:null,titular:"",cuenta:"",
+    moneda:/D[oó]lares|U\$S/i.test(ls[0]||"")?"U$S":"$"};
+  const fechas=cab.join(" ").match(/\d{2}\/\d{2}\/\d{4}/g)||[];
+  if(fechas.length>=2){res.desde=convFecha(fechas[0]);res.hasta=convFecha(fechas[1]);}
+  const lt=ls.find(l=>/CUIT del Responsable/i.test(l));
+  if(lt)res.titular=lt.replace(/CUIT del Responsable.*$/i,"").trim();
+  const iTipo=cab.findIndex(l=>/^Tipo de cuenta$/i.test(l)),lNro=cab.find(l=>/^N[°º]\s*\d/.test(l));
+  res.cuenta=[iTipo>=0?cab[iTipo+1]:"",lNro||""].filter(Boolean).join(" ");
+  // Saldos del cuadro de arriba: los dos primeros importes con $ antes de la tabla
+  const hs=[];
+  cab.forEach(l=>{if(/Saldos Deudores|Promedio|Intereses|Tasa/i.test(l))return;(l.match(/-?\$\s?-?\d{1,3}(?:\.\d{3})*,\d{2}/g)||[]).forEach(x=>hs.push(convImp(x)));});
+  const cabIni=hs.length>=1?hs[0]:null,cabFin=hs.length>=2?hs[1]:null;
+  const corte=/^Resumen de Cuenta|P[aá]gina\s*\d|^\d{14,}[A-Z]$|^Fecha\s+Descripci|^Total\b|^Movimientos$|^Consolidado/i;
+  // Línea de totales: "Total" con importes, o solo los importes con $ (el rótulo
+  // Total a veces queda en el renglón de abajo)
+  const esTotal=l=>/^Total\b/i.test(l)||/^(?:-?\$\s?-?\d{1,3}(?:\.\d{3})*,\d{2}-?\s*){2,}$/.test(l);
+  let saldo=cabIni,ult=null,cont=0,tot=null;
+  for(let i=iTab+1;i<ls.length;i++){
+    const l=ls[i];
+    if(esTotal(l)){tot=(l.match(RE_IMP_G)||[]).map(convImp);break;}
+    const mf=l.match(/^(\d{2}\/\d{2}\/\d{2,4})\s+(.*)$/);
+    if(!mf){
+      if(ult&&cont<6&&!corte.test(l)){ult.detalle=(ult.detalle?ult.detalle+" - ":"")+l;cont++;}
+      else ult=null;
+      continue;
+    }
+    const fecha=convFecha(mf[1]),resto=mf[2];
+    const imps=resto.match(RE_IMP_G)||[];
+    if(imps.length<2){res.errores.push("Renglón que no pude leer: «"+l+"»");ult=null;continue;}
+    const nuevo=convImp(imps[imps.length-1]),impreso=convImp(imps[imps.length-2]);
+    let corteDesc=resto.length;
+    {let pos=0;for(let k=0;k<imps.length-1;k++){const at=resto.indexOf(imps[k],pos);if(k===imps.length-2){corteDesc=at;}pos=at+imps[k].length;}}
+    const desc=resto.slice(0,corteDesc).trim();
+    let imp=impreso;
+    if(saldo!=null){
+      const dif=r2(nuevo-saldo);
+      if(Math.abs(dif-impreso)>CONV_TOL)
+        res.errores.push(convFechaTxt(fecha)+" «"+desc+"»: el saldo cambia "+fmtD(dif)+" pero el importe impreso es "+fmtD(impreso)+".");
+    }
+    if(res.saldoIni==null)res.saldoIni=r2(nuevo-impreso);
+    ult={fecha,comp:"",concepto:desc,detalle:"",importe:imp,saldo:nuevo};
+    res.movs.push(ult);cont=0;saldo=nuevo;
+  }
+  if(res.saldoIni==null)res.saldoIni=cabIni;
+  if(cabIni!=null&&Math.abs(cabIni-res.saldoIni)>CONV_TOL)
+    res.errores.push("el saldo inicial del cuadro de arriba ("+fmtD(cabIni)+") no coincide con el que sale del primer movimiento ("+fmtD(res.saldoIni)+").");
+  res.saldoFin=tot&&tot.length?tot[tot.length-1]:cabFin;
+  if(res.saldoFin==null)res.errores.push("no encontré el saldo final");
+  else if(saldo!=null&&Math.abs(saldo-res.saldoFin)>CONV_TOL)
+    res.errores.push("el último saldo de la tabla ("+fmtD(saldo)+") no coincide con el saldo final ("+fmtD(res.saldoFin)+").");
+  if(tot&&tot.length>=3){
+    const cre=r2(res.movs.reduce((s,m)=>s+(m.importe>0?m.importe:0),0)),deb=r2(res.movs.reduce((s,m)=>s+(m.importe<0?m.importe:0),0));
+    if(Math.abs(cre-tot[0])>CONV_TOL||Math.abs(deb-tot[1])>CONV_TOL)
+      res.errores.push("la suma de los movimientos (créditos "+fmtD(cre)+", débitos "+fmtD(deb)+") no coincide con la línea Total ("+fmtD(tot[0])+", "+fmtD(tot[1])+").");
+  }
+  return res;
+}
+
+// Ordena los resúmenes y controla que cada uno arranque con el saldo con que
+// terminó el anterior, y que no falte ningún período entre medio.
+function convEncadenar(rs){
+  rs.sort((a,b)=>convFechaKey(a.desde)-convFechaKey(b.desde));
+  const av=[];
+  for(let i=1;i<rs.length;i++){
+    const a=rs[i-1],b=rs[i];
+    // Cada resumen arranca el mismo día en que cerró el anterior o al día siguiente
+    const dias=(convDia(b.desde)-convDia(a.hasta));
+    const salta=a.saldoFin!=null&&b.saldoIni!=null&&Math.abs(a.saldoFin-b.saldoIni)>CONV_TOL;
+    if(salta){
+      b.salto=r2(b.saldoIni-a.saldoFin);
+      av.push("«"+b.archivo+"» arranca con saldo "+fmtD(b.saldoIni)+" y el anterior terminó en "+fmtD(a.saldoFin)+" (diferencia "+fmtD(b.salto)+").");
+    }
+    if(dias>1){
+      const f1=convDiaF(convDia(a.hasta)+1),f2=convDiaF(convDia(b.desde)-1);
+      b.hueco={desde:f1,hasta:f2};
+      av.push("No está el resumen del "+convFechaTxt(f1)+" al "+convFechaTxt(f2)+"."+(salta?"":" El saldo encadena igual ("+fmtD(b.saldoIni)+"), así que seguramente en ese período no hubo movimientos, pero conviene confirmarlo."));
+    }
+    if(a.titular&&b.titular&&a.titular!==b.titular)av.push("Ojo: «"+a.archivo+"» es de "+a.titular+" y «"+b.archivo+"» es de "+b.titular+".");
+    if(a.cuenta&&b.cuenta&&a.cuenta!==b.cuenta)av.push("Ojo: «"+a.archivo+"» y «"+b.archivo+"» son de cuentas distintas.");
+  }
+  return av;
+}
+
+// Excel con el formato que toma Importar → Banco. Fechas como fecha de Excel
+// (al mediodía, así ninguna zona horaria las corre de día) e importes numéricos.
+function convFilas(rs,banco){
+  const cfg=CONV_BANCOS[banco];
+  const aoa=[cfg.cols];
+  const serial=f=>(Date.UTC(f.y,f.m-1,f.d)-Date.UTC(1899,11,30))/86400000+0.5;
+  const fila=(f,comp,conc,imp,saldo,det)=>{
+    if(banco==="SANTANDER")return[f,comp,conc,imp,saldo,""];
+    const d=imp!=null&&imp<0?-imp:null,c=imp!=null&&imp>0?imp:null;
+    return banco==="GALICIA"?[f,conc,d,c,saldo,"",det||""]:[f,conc,d,c,saldo,""];
+  };
+  rs.forEach((r,i)=>{
+    if(i===0)aoa.push(fila(r.desde,"","SALDO INICIAL",null,r.saldoIni));
+    else if(r.hueco||r.salto)aoa.push(fila(r.desde,"","*** "+[r.hueco?"NO ESTÁ EL RESUMEN DEL "+convFechaTxt(r.hueco.desde)+" AL "+convFechaTxt(r.hueco.hasta):"",r.salto?"EL SALDO NO ENCADENA (DIFERENCIA "+fmtD(r.salto)+")":""].filter(Boolean).join(" · ")+" — SALDO INICIAL DE "+r.archivo,null,r.saldoIni));
+    r.movs.forEach(m=>aoa.push(fila(m.fecha,m.comp,m.concepto,m.importe,m.saldo,m.detalle)));
+  });
+  return aoa.map((row,i)=>i===0?row:row.map((v,j)=>j===0&&v?{t:"n",v:serial(v),z:"dd/mm/yyyy"}:v==null?"":v));
+}
+function convArmarLibro(rs,banco){
+  const filas=convFilas(rs,banco);
+  const ws=XLSX.utils.aoa_to_sheet(filas.map(r=>r.map(c=>c&&c.t?c.v:c)));
+  filas.forEach((r,i)=>{if(i&&r[0]&&r[0].t){const a=XLSX.utils.encode_cell({r:i,c:0});ws[a].z="dd/mm/yyyy";}});
+  // Formato numérico en importes y saldos
+  const rng=XLSX.utils.decode_range(ws["!ref"]);
+  for(let R=1;R<=rng.e.r;R++)for(let C=1;C<=rng.e.c;C++){
+    const a=XLSX.utils.encode_cell({r:R,c:C});if(ws[a]&&ws[a].t==="n")ws[a].z="#,##0.00";
+  }
+  ws["!cols"]=CONV_BANCOS[banco].cols.map(c=>({wch:c==="Concepto"||c==="Descripción"||c==="Detalle"?60:c==="Cuenta"?40:14}));
+  ws["!autofilter"]={ref:ws["!ref"]};
+  const wb=XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb,ws,"Movimientos");
+  return wb;
+}
+
+// Estado de la pantalla
+function convReset(){E.conv={banco:(E.conv&&E.conv.banco)||"SANTANDER",res:[],errs:[],avisos:[],prog:"",archivos:""};}
+function convSetBanco(b){E.conv.banco=b;E.conv.res=[];E.conv.errs=[];E.conv.avisos=[];E.conv.archivos="";render();}
+async function convArchivos(input){
+  const files=Array.from(input.files||[]);if(!files.length)return;
+  const banco=E.conv.banco,cfg=CONV_BANCOS[banco];
+  E.conv.res=[];E.conv.errs=[];E.conv.avisos=[];
+  E.conv.archivos=files.length===1?files[0].name:files.length+" archivos";
+  for(let i=0;i<files.length;i++){
+    E.conv.prog="Leyendo "+(i+1)+" de "+files.length+": "+files[i].name;render();
+    try{
+      const ls=await leerPDFp(files[i]);
+      if(!ls.length)throw new Error("el PDF no tiene texto (está escaneado). Bajá el resumen original del home banking.");
+      const r=window[cfg.parser](ls);
+      r.archivo=files[i].name;
+      E.conv.res.push(r);
+    }catch(err){E.conv.errs.push(files[i].name+": "+err.message);}
+  }
+  E.conv.prog="";
+  E.conv.avisos=convEncadenar(E.conv.res);
+  input.value="";
+  render();
+}
+function convDescargar(){
+  const c=E.conv;if(!c.res.length)return;
+  const wb=convArmarLibro(c.res,c.banco);
+  const p=c.res[0],u=c.res[c.res.length-1];
+  const fx=f=>f?f.y+"-"+String(f.m).padStart(2,"0"):"";
+  const nom=slug(p.titular||"resumen")+"_"+slug(CONV_BANCOS[c.banco].label)+(p.moneda==="U$S"?"_usd":"")+"_"+fx(p.desde)+"_a_"+fx(u.hasta)+".xlsx";
+  XLSX.writeFile(wb,nom);
+}
+function renderConvertir(){
+  if(!E.conv)convReset();
+  const c=E.conv,cfg=CONV_BANCOS[c.banco];
+  let h=`<div class="toolbar"><h2>Convertir resúmenes PDF a Excel</h2>
+    <span class="mini">No depende de la empresa ni del ejercicio: sirve para cualquier titular.</span></div>`;
+  h+=`<div class="card" style="padding:16px;margin-bottom:12px">
+    <div style="font-size:13px;font-weight:700;margin-bottom:8px">1. Elegí el banco</div>
+    <div style="display:flex;gap:8px;margin-bottom:14px">`;
+  Object.keys(CONV_BANCOS).forEach(k=>{
+    const b=CONV_BANCOS[k];
+    h+=`<button class="btn ${c.banco===k?"primary":""} sm" onclick="convSetBanco('${k}')" ${b.parser?"":'title="Todavía no: falta probarlo con resúmenes reales"'}>${esc(b.label)}${b.parser?"":" (pronto)"}</button>`;
+  });
+  h+=`</div>`;
+  if(!cfg.parser){
+    h+=`<div class="mini" style="color:#92400e">El lector de resúmenes de ${esc(cfg.label)} todavía no está listo.</div></div>`;
+    return h;
+  }
+  h+=`<div style="font-size:13px;font-weight:700;margin-bottom:6px">2. Subí los resúmenes en PDF</div>
+    <div class="mini" style="margin-bottom:10px;line-height:1.5">Podés seleccionar todos juntos, en cualquier orden: se ordenan solos por período. Tienen que ser los PDF que bajan del home banking (no escaneados). Se controla que en cada resumen los saldos cierren renglón por renglón y que cada uno arranque con el saldo con que terminó el anterior. El Excel sale con las columnas <b>${cfg.cols.map(esc).join(" · ")}</b>: completás la columna Cuenta y lo subís en <b>Importar → Banco</b>.</div>
+    <input type="file" accept=".pdf" multiple onchange="convArchivos(this)">
+    ${c.archivos?`<span class="badge bl" style="margin-left:8px">${esc(c.archivos)}</span>`:""}</div>`;
+  if(c.prog)h+=`<div class="card" style="padding:12px 16px;margin-bottom:12px;background:#eff6ff;border-color:#bfdbfe"><div style="font-size:12px;font-weight:700;color:#1e40af">&#x23F3; ${esc(c.prog)}</div></div>`;
+  if(c.errs.length)h+=`<div class="card" style="padding:12px 16px;margin-bottom:12px;background:#fee2e2;border-color:#fca5a5">
+    <div style="font-size:12px;font-weight:700;color:#991b1b;margin-bottom:4px">&#x2717; No pude leer ${c.errs.length===1?"este archivo":c.errs.length+" archivos"}:</div>
+    ${c.errs.map(x=>`<div style="font-size:12px;color:#991b1b">&bull; ${esc(x)}</div>`).join("")}</div>`;
+  if(!c.res.length)return h;
+  const conErr=c.res.filter(r=>r.errores.length);
+  const ok=!conErr.length&&!c.res.some(r=>r.salto);
+  const nMov=c.res.reduce((s,r)=>s+r.movs.length,0);
+  const p=c.res[0],u=c.res[c.res.length-1];
+  h+=`<div class="toolbar"><h2 style="font-size:14px">${esc(p.titular||"")} &middot; ${esc(cfg.label)} ${p.moneda==="U$S"?"(dólares)":""}</h2>
+    <span class="badge bl">${c.res.length} resumen(es) &middot; ${nMov} movimientos</span>
+    <span class="badge ${ok?"gn":"rd"}">${ok?"&#x2713; Los saldos encadenan":"&#x2717; Hay saldos que no cierran"}</span>
+    <div style="flex:1"></div>
+    <button class="btn primary sm" onclick="convDescargar()">&#x2B07; Descargar Excel</button></div>`;
+  if(p.cuenta)h+=`<div class="mini" style="margin:-6px 0 10px">${esc(p.cuenta)}</div>`;
+  if(c.avisos.length)h+=`<div class="card" style="padding:12px 16px;margin-bottom:12px;background:#fef3c7;border-color:#fde68a">
+    ${c.avisos.map(a=>`<div style="font-size:12px;color:#92400e;margin-bottom:3px">&#x26A0; ${esc(a)}</div>`).join("")}
+    <div style="font-size:11px;color:#92400e;margin-top:4px">El Excel se descarga igual, con un renglón marcado con *** en ese lugar (no tiene importe, así que el importador lo ignora).</div></div>`;
+  h+=`<div class="card"><table class="mt num"><thead><tr><th style="text-align:left">Archivo</th><th>Desde</th><th>Hasta</th><th>Saldo inicial</th><th>Movimientos</th><th>Débitos</th><th>Créditos</th><th>Saldo final</th><th style="text-align:left">Control</th></tr></thead><tbody>`;
+  c.res.forEach(r=>{
+    const deb=r.movs.reduce((s,m)=>s+(m.importe<0?-m.importe:0),0),cre=r.movs.reduce((s,m)=>s+(m.importe>0?m.importe:0),0);
+    const bien=!r.errores.length&&!r.salto;
+    h+=`<tr><td style="text-align:left">${esc(r.archivo)}</td><td>${esc(convFechaTxt(r.desde))}</td><td>${esc(convFechaTxt(r.hasta))}</td>
+      <td>${r.saldoIni!=null?fmtD(r.saldoIni):"&mdash;"}</td><td>${r.movs.length}</td><td>${fmtD(deb)}</td><td>${fmtD(cre)}</td>
+      <td>${r.saldoFin!=null?fmtD(r.saldoFin):"&mdash;"}</td>
+      <td style="text-align:left;font-family:system-ui;color:${bien?(r.hueco?"#b45309":"#15803d"):"#b91c1c"}">${bien?(r.hueco?"&#x26A0; Cierra, pero falta el período anterior":"&#x2713; Cierra"):"&#x2717; "+esc(r.errores.concat(r.salto?["no encadena con el anterior"]:[]).join(" · "))}</td></tr>`;
+  });
+  h+=`</tbody></table></div>`;
+  h+=`<div class="mini" style="margin-top:6px">Saldo inicial ${p.saldoIni!=null?fmtD(p.saldoIni):"&mdash;"} (${esc(convFechaTxt(p.desde))}) &rarr; saldo final ${u.saldoFin!=null?fmtD(u.saldoFin):"&mdash;"} (${esc(convFechaTxt(u.hasta))}).</div>`;
+  return h;
+}
+
 // ─── 2. COMPRAS ──────────────────────────────────────────────────────────────
 function mapCompra(nombre){
   const m=DB.mapCompras||{};
@@ -3068,6 +3377,9 @@ function render(){
 
   else if(E.vista==="control"){
     app.innerHTML=renderControl();
+  }
+  else if(E.vista==="convertir"){
+    app.innerHTML=renderConvertir();
   }
   else if(E.vista==="mayores"){
     const rows=getMayores();const g=tGTodos();
